@@ -85,7 +85,7 @@ Gantry crossing times are estimated as `depart_at + cumulative route duration at
 
 - Python 3.13 (`.python-version`; `pyproject.toml` allows 3.12+, but pin 3.13 to match ingestion
   and Worker tooling).
-- [`uv`](https://docs.astral.sh/uv/) **>= 0.12.3** — `pywrangler` needs a recent uv (`brew upgrade uv` on macOS).
+- [`uv`](https://docs.astral.sh/uv/) **>= 0.13.4** — `pywrangler` (workers-py 1.17.9) refuses anything older (`brew upgrade uv` on macOS).
 - Node.js **22** + `npx` for `wrangler` and the web UI build (`web/.node-version`; the SvelteKit
   toolchain refuses Node 23).
 - A Cloudflare account. **Workers Paid is recommended for the API**: the Free plan's 10ms CPU
