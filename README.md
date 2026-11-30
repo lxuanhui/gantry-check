@@ -140,6 +140,19 @@ Flags:
 - `--cache-dir PATH` — cache fetched HTTP responses on disk, so a re-run (e.g. after a
   `--allow-mismatch` decision) doesn't re-fetch everything.
 - `--year Y` — fetch public holidays for a specific year instead of the current/next year default.
+- `--kml-fallback PATH` / `--no-kml-fallback` — where to read gantries from if the live
+  OneMotoring KML can't be fetched (default: the bundled `data/static/erp-kml-0.kml`), or fail
+  instead.
+
+Every single-file download (the KML, the rates zip) is retried up to three times over about 40 s
+on a connection error or a 403/408/425/429/5xx, honouring `Retry-After`; a 404 fails at once.
+If the KML still can't be fetched, the refresh carries on with the bundled copy, logs a warning,
+records `gantries_source = fallback:<sha256>` in the DB's meta table (`live` otherwise), and on
+GitHub Actions raises a `::warning::` annotation so a green run doesn't hide it. A stale copy
+can't slip through: the gantry list is still cross-checked against the live rates PDF, and the
+refresh aborts on any difference unless `--allow-mismatch` is set. When a live fetch succeeds
+but differs from the bundled copy, the log says so; replace `data/static/erp-kml-0.kml` with the
+new file to keep the fallback current.
 
 This is also what `.github/workflows/refresh.yml` runs on a schedule (see
 [GitHub Actions](#github-actions)).
@@ -331,7 +344,7 @@ A manual deploy from a laptop is still possible (`uv run pywrangler deploy` with
 
 ```
 gantry-check refresh [--db PATH] [--out PATH] [--allow-mismatch] [--cache-dir PATH] [--year Y]
-                      [--no-lines]
+                      [--no-lines] [--kml-fallback PATH | --no-kml-fallback]
 gantry-check rates GANTRY --at ISO [--vehicle car|motorcycle|hgv|vhgv] [--table] [--db PATH]
 gantry-check route --from LAT,LNG --to LAT,LNG [--engine google|onemap] [--depart-at ISO]
 gantry-check estimate --from LAT,LNG --to LAT,LNG [--depart-at ISO]

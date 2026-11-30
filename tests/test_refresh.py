@@ -97,6 +97,12 @@ def _no_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_retry_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retries still happen, they just do not wait 40 seconds of wall clock."""
+    monkeypatch.setattr(sources, "RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+
+
+@pytest.fixture(autouse=True)
 def _stub_holidays(monkeypatch: pytest.MonkeyPatch) -> None:
     """data.gov.sg is out of scope here; `test_holidays.py` covers it."""
 
@@ -411,3 +417,71 @@ def test_cli_rates_sunday_is_free(populated_db: Path, capsys: pytest.CaptureFixt
 def test_cli_rates_missing_db(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         main(["rates", "35", "--db", str(tmp_path / "nope.sqlite")])
+
+
+# ------------------------------------------------------------------------ KML fallback
+
+
+async def test_bundled_kml_fallback_is_the_full_gantry_list() -> None:
+    """The committed fallback must be a complete KML, not a trimmed test fixture."""
+    from gantry_check.ingest.kml_gantries import load_zones, parse_kml
+
+    gantries = parse_kml(
+        refresh_module.DEFAULT_KML_FALLBACK.read_bytes(),
+        zones=load_zones(refresh_module.DEFAULT_ZONES_CSV),
+    )
+    assert len(gantries) == 78
+
+
+async def test_refresh_falls_back_to_the_bundled_kml(
+    upstream: respx.MockRouter, tmp_path: Path
+) -> None:
+    kml_route = upstream.get(KML_URL).mock(return_value=httpx.Response(403))
+    fallback = tmp_path / "erp-kml-0.kml"
+    fallback.write_bytes((FIXTURES / "erp-kml-0.kml").read_bytes())
+    logs: list[str] = []
+
+    with SqliteRepo(":memory:") as repo:
+        result = await run_refresh(
+            repo,
+            out_path=None,
+            allow_mismatch=True,
+            kml_fallback=fallback,
+            log=logs.append,
+        )
+        assert kml_route.call_count == 1 + len(sources.RETRY_DELAYS_S)
+        assert result.gantry_count == 78
+        assert result.used_kml_fallback
+        assert result.kml_source == f"fallback:{sources.sha256_hex(fallback.read_bytes())}"
+        assert await repo.get_meta("gantries_source") == result.kml_source
+        assert await repo.active_snapshot() is not None
+    assert any("WARNING" in line and "403" in line for line in logs)
+
+
+async def test_refresh_without_a_fallback_still_fails_on_a_kml_error(
+    upstream: respx.MockRouter, tmp_path: Path
+) -> None:
+    upstream.get(KML_URL).mock(return_value=httpx.Response(403))
+    with SqliteRepo(":memory:") as repo:
+        with pytest.raises(httpx.HTTPStatusError):
+            await run_refresh(repo, out_path=None, kml_fallback=None, log=lambda _: None)
+        with pytest.raises(httpx.HTTPStatusError):
+            await run_refresh(
+                repo, out_path=None, kml_fallback=tmp_path / "missing.kml", log=lambda _: None
+            )
+
+
+async def test_refresh_records_a_live_kml_and_flags_a_stale_fallback(
+    upstream: respx.MockRouter, tmp_path: Path
+) -> None:
+    stale = tmp_path / "erp-kml-0.kml"
+    stale.write_bytes(b"<kml/>")
+    logs: list[str] = []
+    with SqliteRepo(":memory:") as repo:
+        result = await run_refresh(
+            repo, out_path=None, allow_mismatch=True, kml_fallback=stale, log=logs.append
+        )
+        assert result.kml_source == "live"
+        assert not result.used_kml_fallback
+        assert await repo.get_meta("gantries_source") == "live"
+    assert any("differs from the bundled fallback" in line for line in logs)

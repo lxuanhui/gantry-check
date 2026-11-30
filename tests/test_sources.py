@@ -74,6 +74,90 @@ def test_fetch_bytes_raises_on_404(tmp_path: Path) -> None:
     assert not cache_path(tmp_path, EXAMPLE_URL).exists()
 
 
+@pytest.mark.parametrize("status", [403, 429, 503])
+@respx.mock
+def test_fetch_bytes_retries_a_transient_status(status: int, tmp_path: Path) -> None:
+    route = respx.get(EXAMPLE_URL).mock(
+        side_effect=[
+            httpx.Response(status),
+            httpx.Response(status),
+            httpx.Response(200, content=b"ok"),
+        ]
+    )
+    slept: list[float] = []
+    with httpx.Client() as client:
+        data = fetch_bytes(
+            client, EXAMPLE_URL, tmp_path, retry_delays=(1.0, 2.0, 3.0), sleep=slept.append
+        )
+    assert data == b"ok"
+    assert route.call_count == 3
+    assert slept == [1.0, 2.0]
+    assert cache_path(tmp_path, EXAMPLE_URL).read_bytes() == b"ok"
+
+
+@respx.mock
+def test_fetch_bytes_retries_a_connection_error() -> None:
+    route = respx.get(EXAMPLE_URL).mock(
+        side_effect=[httpx.ConnectError("boom"), httpx.Response(200, content=b"ok")]
+    )
+    slept: list[float] = []
+    with httpx.Client() as client:
+        assert fetch_bytes(client, EXAMPLE_URL, retry_delays=(5.0,), sleep=slept.append) == b"ok"
+    assert route.call_count == 2
+    assert slept == [5.0]
+
+
+@respx.mock
+def test_fetch_bytes_gives_up_after_the_last_retry(tmp_path: Path) -> None:
+    route = respx.get(EXAMPLE_URL).mock(return_value=httpx.Response(403))
+    slept: list[float] = []
+    with httpx.Client() as client, pytest.raises(httpx.HTTPStatusError) as excinfo:
+        fetch_bytes(client, EXAMPLE_URL, tmp_path, retry_delays=(1.0, 2.0), sleep=slept.append)
+    assert excinfo.value.response.status_code == 403
+    assert route.call_count == 3
+    assert slept == [1.0, 2.0]
+    assert not cache_path(tmp_path, EXAMPLE_URL).exists()
+
+
+@respx.mock
+def test_fetch_bytes_gives_up_on_a_persistent_connection_error() -> None:
+    route = respx.get(EXAMPLE_URL).mock(side_effect=httpx.ConnectError("boom"))
+    with httpx.Client() as client, pytest.raises(httpx.ConnectError):
+        fetch_bytes(client, EXAMPLE_URL, retry_delays=(0.0,), sleep=lambda _: None)
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_fetch_bytes_does_not_retry_a_404() -> None:
+    route = respx.get(EXAMPLE_URL).mock(return_value=httpx.Response(404))
+    slept: list[float] = []
+    with httpx.Client() as client, pytest.raises(httpx.HTTPStatusError):
+        fetch_bytes(client, EXAMPLE_URL, retry_delays=(1.0, 2.0), sleep=slept.append)
+    assert route.call_count == 1
+    assert slept == []
+
+
+@pytest.mark.parametrize(("header", "expected"), [("10", 10.0), ("0", 1.0), ("9999", 60.0)])
+@respx.mock
+def test_fetch_bytes_honours_retry_after(header: str, expected: float) -> None:
+    """Retry-After can lengthen a pause (capped at a minute) but never shorten it."""
+    respx.get(EXAMPLE_URL).mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": header}),
+            httpx.Response(200, content=b"ok"),
+        ]
+    )
+    slept: list[float] = []
+    with httpx.Client() as client:
+        fetch_bytes(client, EXAMPLE_URL, retry_delays=(1.0,), sleep=slept.append)
+    assert slept == [expected]
+
+
+def test_fetch_bytes_default_delays_cover_most_of_a_minute() -> None:
+    assert len(sources.RETRY_DELAYS_S) >= 2
+    assert 30.0 <= sum(sources.RETRY_DELAYS_S) <= 120.0
+
+
 # ------------------------------------------------------------------ fetch_all_html_tables
 
 

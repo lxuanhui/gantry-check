@@ -22,7 +22,7 @@ from gantry_check.config import Settings, load_dotenv
 from gantry_check.domain.daytype import day_type_for, to_sgt
 from gantry_check.domain.models import SGT, DayType, LatLng, VehicleType
 from gantry_check.domain.pricing import charge_cents, format_sgd
-from gantry_check.ingest.refresh import RefreshError, run_refresh
+from gantry_check.ingest.refresh import DEFAULT_KML_FALLBACK, RefreshError, run_refresh
 from gantry_check.matching.estimate import estimate_trip
 from gantry_check.repo.sqlite import SqliteRepo
 from gantry_check.routing.base import RoutingError, build_engine
@@ -91,6 +91,7 @@ def _cmd_refresh(args: argparse.Namespace) -> int:
                 cache_dir=Path(args.cache_dir) if args.cache_dir else None,
                 years=args.years,
                 include_lines=not args.no_lines,
+                kml_fallback=None if args.no_kml_fallback else Path(args.kml_fallback),
             )
         print()
         print(f"snapshot        {result.snapshot_id}")
@@ -99,7 +100,14 @@ def _cmd_refresh(args: argparse.Namespace) -> int:
         print(f"rate bands      {result.band_count}")
         print(f"holidays        {result.holiday_count}")
         print(f"mismatches      {len(result.mismatches)}")
+        print(f"gantries from   {result.kml_source}")
         print(f"sql             {result.sql_path or '(not written)'}")
+        if result.used_kml_fallback and os.environ.get("GITHUB_ACTIONS") == "true":
+            # Otherwise a green run would hide that the gantry list came from the bundled copy.
+            print(
+                "::warning title=ERP KML fallback::the OneMotoring KML could not be fetched; "
+                "gantries came from the bundled copy in data/static/erp-kml-0.kml"
+            )
         return 0
 
     try:
@@ -278,6 +286,17 @@ def _build_parser(settings: Settings) -> argparse.ArgumentParser:
         help="store the snapshot even when the HTML tables and the PDF disagree",
     )
     refresh.add_argument("--cache-dir", default=None, help="cache downloads under this directory")
+    refresh.add_argument(
+        "--kml-fallback",
+        default=str(DEFAULT_KML_FALLBACK),
+        help="KML to read gantries from if the live OneMotoring fetch fails "
+        "(default: the bundled data/static/erp-kml-0.kml)",
+    )
+    refresh.add_argument(
+        "--no-kml-fallback",
+        action="store_true",
+        help="fail the refresh instead of falling back when the live KML fetch fails",
+    )
     refresh.add_argument(
         "--no-lines",
         action="store_true",

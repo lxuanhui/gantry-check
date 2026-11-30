@@ -11,7 +11,8 @@ import hashlib
 import io
 import time
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -40,6 +41,18 @@ DEFAULT_HEADERS = {
 #: Minimum wall-clock gap between two outgoing requests. LTA is a small public site; be polite.
 REQUEST_SPACING_S = 0.1
 
+#: Pauses before each retry of a failed `fetch_bytes`, so 1 + len(...) attempts in all. Spread
+#: over most of a minute: a WAF block or a brief outage at LTA usually clears within that.
+RETRY_DELAYS_S: tuple[float, ...] = (2.0, 8.0, 30.0)
+
+#: Statuses worth asking again for. 403 is here because onemotoring's WAF answers a transient
+#: block with it (a scheduled refresh got one on 2026-11-30 after weeks of 200s). A 404 is not:
+#: a missing page means our URL is wrong or LTA moved it, and retrying will not fix that.
+RETRYABLE_STATUSES = frozenset({403, 408, 425, 429, 500, 502, 503, 504})
+
+#: Upper bound on a server-sent Retry-After, so a hostile or buggy value cannot stall the job.
+MAX_RETRY_AFTER_S = 60.0
+
 
 def sha256_hex(data: bytes) -> str:
     """Hex digest used both for cache filenames and for snapshot provenance."""
@@ -60,17 +73,71 @@ def cache_path(cache_dir: Path, url: str) -> Path:
     return cache_dir / f"{sha256_hex(url.encode('utf-8'))}{suffix}"
 
 
-def fetch_bytes(client: httpx.Client, url: str, cache_dir: Path | None = None) -> bytes:
+def _retry_after_s(response: httpx.Response) -> float | None:
+    """The server's Retry-After, in seconds, if it sent a usable one (delta or HTTP date)."""
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        seconds = when.timestamp() - time.time()
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_S)
+
+
+def _get_with_retries(
+    client: httpx.Client,
+    url: str,
+    *,
+    delays: Iterable[float],
+    sleep: Callable[[float], None],
+) -> httpx.Response:
+    """GET `url`, retrying transport errors and `RETRYABLE_STATUSES` after each of `delays`.
+
+    The last failure is raised as-is: `httpx.HTTPStatusError` for a bad status,
+    `httpx.TransportError` for a connection that never completed.
+    """
+    pending = list(delays)
+    while True:
+        try:
+            response = client.get(url, headers=DEFAULT_HEADERS, follow_redirects=True)
+        except httpx.TransportError:
+            if not pending:
+                raise
+            sleep(pending.pop(0))
+            continue
+        if response.status_code not in RETRYABLE_STATUSES or not pending:
+            response.raise_for_status()
+            return response
+        delay = pending.pop(0)
+        retry_after = _retry_after_s(response)
+        sleep(max(delay, retry_after) if retry_after is not None else delay)
+
+
+def fetch_bytes(
+    client: httpx.Client,
+    url: str,
+    cache_dir: Path | None = None,
+    *,
+    retry_delays: Iterable[float] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bytes:
     """GET `url`, optionally reading from / writing to a content cache.
 
-    Raises `httpx.HTTPStatusError` on any non-2xx response: a missing upstream page is a bug in
-    our gantry list or a change at LTA, never something to silently skip.
+    Transient failures (`RETRYABLE_STATUSES`, connection errors) are retried after each of
+    `retry_delays` (default `RETRY_DELAYS_S`). Anything else, or a failure that outlasts the
+    retries, raises `httpx.HTTPStatusError` / `httpx.TransportError`: a missing upstream page is
+    a bug in our gantry list or a change at LTA, never something to silently skip.
     """
     path = cache_path(cache_dir, url) if cache_dir is not None else None
     if path is not None and path.exists():
         return path.read_bytes()
-    response = client.get(url, headers=DEFAULT_HEADERS, follow_redirects=True)
-    response.raise_for_status()
+    delays = RETRY_DELAYS_S if retry_delays is None else retry_delays
+    response = _get_with_retries(client, url, delays=delays, sleep=sleep)
     data = response.content
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)

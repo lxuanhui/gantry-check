@@ -46,6 +46,11 @@ from gantry_check.repo.sqlite import SqliteRepo
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_ZONES_CSV = PROJECT_ROOT / "data" / "static" / "annex_d_zones.csv"
 DEFAULT_OVERRIDES_CSV = PROJECT_ROOT / "data" / "static" / "gantry_overrides.csv"
+#: Last known-good copy of the OneMotoring KML, used when the live fetch fails (see `_fetch_kml`).
+DEFAULT_KML_FALLBACK = PROJECT_ROOT / "data" / "static" / "erp-kml-0.kml"
+
+#: `RefreshResult.kml_source` / the `gantries_source` meta value for a live KML.
+KML_SOURCE_LIVE = "live"
 
 HTTP_TIMEOUT_S = 30.0
 USER_AGENT = "gantry-check/0.1 (+https://github.com/)"
@@ -71,6 +76,12 @@ class RefreshResult:
     #: Gantries whose geometry a curated override replaced after the automatic join.
     overrides_applied: list[str] = field(default_factory=list)
     sql_path: Path | None = None
+    #: `"live"`, or `"fallback:<sha256>"` when the bundled KML stood in for a failed fetch.
+    kml_source: str = KML_SOURCE_LIVE
+
+    @property
+    def used_kml_fallback(self) -> bool:
+        return self.kml_source != KML_SOURCE_LIVE
 
 
 def _as_utc(moment: datetime | None) -> datetime:
@@ -131,12 +142,16 @@ async def run_refresh(
     now: datetime | None = None,
     zones_csv: Path | None = None,
     overrides_csv: Path | None = DEFAULT_OVERRIDES_CSV,
+    kml_fallback: Path | None = DEFAULT_KML_FALLBACK,
     log: Callable[[str], None] = print,
 ) -> RefreshResult:
     """Fetch gantries, rates and holidays, cross-check them, and write an active snapshot.
 
     Raises `RefreshError` when the HTML tables and the base-rate PDF disagree, unless
     `allow_mismatch` is set (LTA's PDF lags the tables by a few days around a rate change).
+
+    If the OneMotoring KML cannot be fetched, the gantries are read from `kml_fallback` instead
+    (`None` disables that and lets the fetch error propagate). See `_fetch_kml`.
     """
     fetched_at = _as_utc(now)
     headers = {"User-Agent": USER_AGENT}
@@ -154,6 +169,7 @@ async def run_refresh(
             fetched_at=fetched_at,
             zones_csv=zones_csv,
             overrides_csv=overrides_csv,
+            kml_fallback=kml_fallback,
             log=log,
         )
 
@@ -170,6 +186,7 @@ async def run_refresh(
             fetched_at=fetched_at,
             zones_csv=zones_csv,
             overrides_csv=overrides_csv,
+            kml_fallback=kml_fallback,
             log=log,
         )
 
@@ -187,6 +204,38 @@ async def _fetch_tables(
         return await fetch_all_html_tables(owned, gantry_numbers, cache_dir=cache_dir)
 
 
+def _fetch_kml(
+    client: httpx.Client,
+    cache_dir: Path | None,
+    fallback: Path | None,
+    log: Callable[[str], None],
+) -> tuple[bytes, str]:
+    """The OneMotoring KML and where it came from (`KML_SOURCE_LIVE` or `"fallback:<sha256>"`).
+
+    `fetch_bytes` already retries transient failures. If the fetch still fails, the bundled
+    last-known-good copy at `fallback` is used instead, with a warning. That is safe because the
+    gantry list barely changes, and a stale one cannot slip through unnoticed: step 4
+    cross-checks the gantry numbers against the live rates PDF and aborts on any difference
+    (unless `allow_mismatch`), and the rate bands themselves always come live from the HTML.
+    """
+    try:
+        data = fetch_bytes(client, KML_URL, cache_dir)
+    except httpx.HTTPError as exc:
+        if fallback is None or not fallback.exists():
+            raise
+        data = fallback.read_bytes()
+        digest = sha256_hex(data)
+        log(f"  WARNING: could not fetch the KML ({exc}); using the bundled copy at {fallback}")
+        return data, f"fallback:{digest}"
+
+    if fallback is not None and fallback.exists() and fallback.read_bytes() != data:
+        log(
+            f"  NOTE: the live KML differs from the bundled fallback at {fallback}; "
+            "consider updating it"
+        )
+    return data, KML_SOURCE_LIVE
+
+
 async def _run(
     repo: SqliteRepo,
     *,
@@ -200,6 +249,7 @@ async def _run(
     fetched_at: datetime,
     zones_csv: Path | None,
     overrides_csv: Path | None,
+    kml_fallback: Path | None,
     log: Callable[[str], None],
 ) -> RefreshResult:
     await repo.apply_migrations()
@@ -207,7 +257,8 @@ async def _run(
     # 1. Gantries, from the OneMotoring KML plus the static Annex D zone mapping.
     log(f"fetching gantries from {KML_URL}")
     zones = load_zones(zones_csv or DEFAULT_ZONES_CSV)
-    gantries = parse_kml(fetch_bytes(client, KML_URL, cache_dir), zones=zones)
+    kml_bytes, kml_source = _fetch_kml(client, cache_dir, kml_fallback, log)
+    gantries = parse_kml(kml_bytes, zones=zones)
     if not gantries:
         raise RefreshError("the ERP KML yielded no gantries")
     numbers = [g.number for g in gantries]
@@ -303,6 +354,7 @@ async def _run(
     await repo.set_meta("last_refresh_at", fetched_at.isoformat())
     await repo.set_meta("last_refresh_effective_from", pdf.effective_from.isoformat())
     await repo.set_meta("last_refresh_mismatches", str(len(mismatches)))
+    await repo.set_meta("gantries_source", kml_source)
     if include_lines:
         await repo.set_meta("gantry_lines_dataset", GANTRY_GEOJSON_DATASET_ID)
         await repo.set_meta("gantries_without_lines", ",".join(without_lines))
@@ -328,4 +380,5 @@ async def _run(
         lines_matched=lines_matched,
         overrides_applied=overrides_applied,
         sql_path=sql_path,
+        kml_source=kml_source,
     )
